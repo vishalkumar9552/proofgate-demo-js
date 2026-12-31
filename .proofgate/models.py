@@ -9,7 +9,7 @@ from typing import Any
 try:
     from __init__ import __version__ as PROOFGATE_VERSION
 except ImportError:
-    PROOFGATE_VERSION = "5.11.0"
+    PROOFGATE_VERSION = "5.11.1"
 
 
 class RuleCode(str, Enum):

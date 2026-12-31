@@ -665,7 +665,16 @@ def _build_execution_plan(
             js_tests = _discover_all_lang_tests(scratch, "javascript")
         if js_tests:
             if (scratch / "package.json").is_file() and shutil.which("npm"):
-                plan.append(("npm test", ["npm", "test", "--", "--watchAll=false"], js_tests[0]))
+                js_flavor = _detect_js_test_flavor(scratch)
+                if js_flavor == "jest":
+                    js_cmd = ["npm", "test", "--", "--watchAll=false"]
+                elif js_flavor == "vitest":
+                    js_cmd = ["npm", "test", "--", "--run"]
+                elif js_flavor == "node_test":
+                    js_cmd = ["npm", "test", "--", "--test-reporter=tap"]
+                else:
+                    js_cmd = ["npm", "test"]
+                plan.append(("npm test", js_cmd, js_tests[0]))
             else:
                 plan.append(("js-missing", js_tests, js_tests[0]))
         else:
@@ -954,6 +963,101 @@ def _parse_js_json_report(report_file: Path, default_file: str) -> tuple[dict[st
     return outcomes, completed
 
 
+def _detect_js_test_flavor(work_copy: Path) -> str:
+    """Detect JS test runner flavor from package.json: 'vitest', 'jest', 'node_test', or 'generic'."""
+    pkg_path = work_copy / "package.json"
+    if not pkg_path.is_file():
+        return "generic"
+    raw = pkg_path.read_text(encoding="utf-8", errors="replace")
+    test_script = ""
+    try:
+        pkg = json.loads(raw)
+        if isinstance(pkg, dict):
+            scripts = pkg.get("scripts")
+            if isinstance(scripts, dict) and isinstance(scripts.get("test"), str):
+                test_script = scripts["test"].lower()
+    except json.JSONDecodeError:
+        pass
+
+    lower_raw = raw.lower()
+    if "vitest" in test_script or (not test_script and "vitest" in lower_raw):
+        return "vitest"
+    if "jest" in test_script or (not test_script and "jest" in lower_raw):
+        return "jest"
+    if re.search(r"\bnode\b[^\n]*--test\b", test_script):
+        return "node_test"
+    if "vitest" in lower_raw and not test_script:
+        return "vitest"
+    if "jest" in lower_raw and not test_script:
+        return "jest"
+    return "generic"
+
+
+def _parse_node_tap_outcomes(output: str, default_file: str) -> tuple[dict[str, TestOutcome], bool]:
+    """Parse Node.js built-in test runner TAP output (`node --test --test-reporter=tap`).
+
+    Returns (outcomes, completed_sentinel_valid).
+    A valid TAP plan (`1..N`) or `# tests N` summary is required so `process.exit(0)` mid-test fails closed.
+    """
+    outcomes: dict[str, TestOutcome] = {}
+    lines = output.splitlines()
+    has_plan_or_summary = False
+    last_failed_tid: str | None = None
+    in_yaml = False
+
+    for line in lines:
+        if re.match(r"^1\.\.\d+\s*$", line) or re.match(r"^#\s+tests\s+\d+\s*$", line):
+            has_plan_or_summary = True
+            in_yaml = False
+            last_failed_tid = None
+            continue
+
+        m = re.match(r"^(ok|not ok)\s+(\d+)\s*-\s*(.+?)\s*$", line)
+        if m:
+            in_yaml = False
+            last_failed_tid = None
+            verdict_tok, _idx, raw_name = m.group(1), m.group(2), m.group(3)
+            # Strip trailing TAP directive (# SKIP / # TODO)
+            directive = ""
+            if " # " in raw_name:
+                name_part, directive = raw_name.split(" # ", 1)
+                tid = name_part.strip()
+                directive = directive.strip().upper()
+            else:
+                tid = raw_name.strip()
+            if not tid:
+                continue
+            if directive.startswith(("SKIP", "TODO")):
+                status = "SKIP"
+            elif verdict_tok == "ok":
+                status = "PASS"
+            else:
+                status = "FAIL"
+                last_failed_tid = tid
+            outcomes[tid] = TestOutcome(test_id=tid, status=status, file=default_file, detail="")
+            continue
+
+        if last_failed_tid is not None:
+            stripped = line.strip()
+            if stripped == "---":
+                in_yaml = True
+                continue
+            if stripped == "...":
+                in_yaml = False
+                last_failed_tid = None
+                continue
+            if in_yaml and not outcomes[last_failed_tid].detail:
+                if stripped.startswith(("error:", "failureType:", "code:")):
+                    outcomes[last_failed_tid] = TestOutcome(
+                        test_id=last_failed_tid,
+                        status="FAIL",
+                        file=default_file,
+                        detail=stripped[:220],
+                    )
+
+    return outcomes, (has_plan_or_summary and bool(outcomes))
+
+
 def _run_js_with_json_report(
     work_copy: Path,
     scratch_dir: Path,
@@ -961,20 +1065,20 @@ def _run_js_with_json_report(
     base_cmd: list[str],
     default_file: str,
 ) -> tuple[int, str, dict[str, TestOutcome], bool]:
-    """Run Jest/Vitest with out-of-band `--outputFile` JSON report when detected in package.json."""
-    pkg_text = ""
-    pkg_path = work_copy / "package.json"
-    if pkg_path.is_file():
-        pkg_text = pkg_path.read_text(encoding="utf-8", errors="replace").lower()
+    """Run Jest/Vitest (JSON report), Node built-in `node --test` (TAP), or generic `npm test`."""
+    flavor = _detect_js_test_flavor(work_copy)
+    if flavor == "node_test":
+        cmd = ["npm", "test", "--", "--test-reporter=tap"]
+        rc, out = _run_generic_in_tree(work_copy, cmd)
+        outcomes, completed = _parse_node_tap_outcomes(out, default_file)
+        return rc, out, outcomes, completed
 
-    is_vitest = "vitest" in pkg_text
-    is_jest = "jest" in pkg_text
-    if not (is_jest or is_vitest):
+    if flavor not in {"jest", "vitest"}:
         rc, out = _run_generic_in_tree(work_copy, base_cmd)
         return rc, out, {}, True
 
     report_file = scratch_dir / f"pg-js-{tag}-{secrets.token_hex(6)}.json"
-    if is_vitest:
+    if flavor == "vitest":
         cmd = ["npm", "test", "--", "--run", "--reporter=json", f"--outputFile={report_file}"]
     else:
         cmd = ["npm", "test", "--", "--watchAll=false", "--json", f"--outputFile={report_file}"]
@@ -1000,6 +1104,15 @@ def _parse_runner_counts(runner_name: str, output: str) -> tuple[int, int, int]:
         passed = int(m_pass.group(1)) if m_pass else 0
         failed = int(m_fail.group(1)) if m_fail else 0
         total = int(m_total.group(1)) if m_total else (passed + failed)
+        if total > 0:
+            return (total, passed, failed)
+        # Fallback for Node built-in `node --test` (TAP `# tests N` or spec `ℹ tests N`)
+        n_total = re.search(r"(?:^#|ℹ)\s*tests\s+(\d+)", output, re.MULTILINE)
+        n_pass = re.search(r"(?:^#|ℹ)\s*pass\s+(\d+)", output, re.MULTILINE)
+        n_fail = re.search(r"(?:^#|ℹ)\s*fail\s+(\d+)", output, re.MULTILINE)
+        passed = int(n_pass.group(1)) if n_pass else 0
+        failed = int(n_fail.group(1)) if n_fail else 0
+        total = int(n_total.group(1)) if n_total else (passed + failed)
         return (total, passed, failed)
 
     return (0, 0, 0)
@@ -1266,8 +1379,13 @@ def _run_python_nonce_collector(
 
 def _run_generic_in_tree(work_copy: Path, cmd: list[str]) -> tuple[int, str]:
     env = _build_safe_child_env()
+    exec_cmd = list(cmd)
+    if exec_cmd and not os.path.isabs(exec_cmd[0]):
+        resolved = shutil.which(exec_cmd[0], path=env.get("PATH"))
+        if resolved:
+            exec_cmd[0] = resolved
     rc, out, err = _run_subprocess_bounded(
-        cmd,
+        exec_cmd,
         cwd=work_copy,
         env=env,
         timeout=ORACLE_TIMEOUT_SECONDS,

@@ -26,7 +26,7 @@ from pathlib import Path
 try:
     from __init__ import PROOFGATE_VERSION
 except ImportError:  # pragma: no cover
-    PROOFGATE_VERSION = "5.11.0"
+    PROOFGATE_VERSION = "5.11.1"
 
 CACHE_SCHEMA_VERSION = 3
 
