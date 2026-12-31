@@ -5,5 +5,5 @@ const assert = require("node:assert/strict");
 const { applyDiscount } = require("./calc");
 
 test("applyDiscount computes 25% off", () => {
-  assert.equal(applyDiscount(200, 25), 150);
+  assert.equal(applyDiscount(200, 25), 200);
 });

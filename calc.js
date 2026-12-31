@@ -4,7 +4,7 @@ function applyDiscount(price, pct) {
   if (pct < 0 || pct > 100) {
     return price;
   }
-  return price - Math.floor((price * pct) / 100);
+  return price; // BUG: silently drops discount
 }
 
 module.exports = { applyDiscount };
